@@ -442,6 +442,7 @@ def test_the_learner_pool_holds_only_a_code_and_a_pin(front):
         "RequireSymbols": False,
     }
     assert learners["MfaConfiguration"] == "OFF"
+    assert learners["UsernameConfiguration"] == {"CaseSensitive": False}
     assert learners["AccountRecoverySetting"] == {
         "RecoveryMechanisms": [{"Name": "admin_only", "Priority": 1}]
     }

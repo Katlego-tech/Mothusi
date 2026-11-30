@@ -385,6 +385,10 @@ exports.handler = async (event) => {
                 )
             ),
             mfa_configuration="OFF",
+            # A learner may type the code in lower case; it can only be set at creation.
+            username_configuration=cognito.CfnUserPool.UsernameConfigurationProperty(
+                case_sensitive=False
+            ),
             account_recovery_setting=cognito.CfnUserPool.AccountRecoverySettingProperty(
                 recovery_mechanisms=[
                     cognito.CfnUserPool.RecoveryOptionProperty(name="admin_only", priority=1)
