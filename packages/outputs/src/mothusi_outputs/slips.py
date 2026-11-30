@@ -1,4 +1,8 @@
-"""Printable learner sign-in credentials, without roster names (§6.5)."""
+"""Printable learner sign-in credentials, without roster names (§6.5).
+
+A slip without a PIN is the laptop's: no learner pool, so the code alone is typed in
+(learner-section.md §6.2) and the slip says no PIN is needed.
+"""
 
 import re
 from collections.abc import Sequence
@@ -13,16 +17,23 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 
+NO_PIN = "PIN: not needed on this computer"
+FIRST_SIGN_IN = (
+    "Sign in at the address your teacher gives you; you will choose a new PIN the first time."
+)
+LAPTOP_SIGN_IN = "Sign in at the address your teacher gives you."
 
-def learner_slips_pdf(class_label: str, slips: Sequence[tuple[str, str]]) -> bytes:
-    """Render eight cut-out slips per A4 page, validating credentials first."""
+
+def learner_slips_pdf(class_label: str, slips: Sequence[tuple[str, str | None]]) -> bytes:
+    """Render eight cut-out slips per A4 page, validating credentials first. A PIN of None
+    prints "PIN: not needed on this computer" (the laptop, where there is no learner pool)."""
     if not slips:
         raise ValueError("slips must not be empty")
     seen: set[str] = set()
     for code, pin in slips:
         if re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{8}", code) is None:
             raise ValueError("invalid learner code")
-        if re.fullmatch(r"[0-9]{6}", pin) is None:
+        if pin is not None and re.fullmatch(r"[0-9]{6}", pin) is None:
             raise ValueError("PIN must contain exactly 6 digits")
         if code in seen:
             raise ValueError("duplicate learner code")
@@ -45,16 +56,11 @@ def learner_slips_pdf(class_label: str, slips: Sequence[tuple[str, str]]) -> byt
     width = (A4[0] - 2 * margin) / 2
     height = (A4[1] - 2 * margin) / 4
     padding = 6 * mm
-    instructions = cast(
-        list[str],
-        simpleSplit(
-            "Sign in at the address your teacher gives you; you will "
-            "choose a new PIN the first time.",
-            regular,
-            9,
-            width - 2 * padding,
-        ),
-    )
+
+    def wrapped(text: str) -> list[str]:
+        return cast(list[str], simpleSplit(text, regular, 9, width - 2 * padding))
+
+    first_sign_in, laptop_sign_in = wrapped(FIRST_SIGN_IN), wrapped(LAPTOP_SIGN_IN)
     for index, (code, pin) in enumerate(slips):
         position = index % 8
         column = position % 2
@@ -79,10 +85,15 @@ def learner_slips_pdf(class_label: str, slips: Sequence[tuple[str, str]]) -> byt
         text.setCharSpace(0)
         canvas.drawText(text)
         canvas.setFont(regular, 9)
-        canvas.drawString(x, top - 36 * mm, "First PIN")
-        canvas.setFont(bold, 14)
-        canvas.drawString(x, top - 43 * mm, pin)
-        canvas.setFont(regular, 9)
+        if pin is None:
+            canvas.drawString(x, top - 36 * mm, NO_PIN)
+            instructions = laptop_sign_in
+        else:
+            canvas.drawString(x, top - 36 * mm, "First PIN")
+            canvas.setFont(bold, 14)
+            canvas.drawString(x, top - 43 * mm, pin)
+            canvas.setFont(regular, 9)
+            instructions = first_sign_in
         for line_index, line in enumerate(instructions):
             canvas.drawString(x, top - 52 * mm - line_index * 12, line)
         if position == 7 or index == len(slips) - 1:

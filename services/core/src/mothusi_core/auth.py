@@ -1,21 +1,26 @@
-"""Teacher sign-in on the AWS URL: a Cognito ID token on every API call (deployment-aws.md §6.5).
+"""Sign-in on the AWS URL: a Cognito ID token on every API call (deployment-aws.md §6.5).
 
-The check is off when COGNITO_USER_POOL_ID is unset (the laptop, the tests), so the local build runs
-exactly as before. Learner note links (GET /n/{token}) and the health checks never need a teacher
-token: a note link's own HMAC token is its credential (outputs-and-delivery.md §6.2).
+Two pools, routed by the token's issuer (learner-section.md §6.3): a teacher token opens every
+route except /learn/*, a learner token opens /learn/* only, and the learner's code is the token's
+cognito:username. The check is off when COGNITO_USER_POOL_ID is unset (the laptop, the tests), so
+the local build runs exactly as before; with COGNITO_LEARNER_POOL_ID unset, learners have no token.
+Learner note links (GET /n/{token}) and the health checks never need a token: a note link's own HMAC
+token is its credential (outputs-and-delivery.md §6.2).
 """
 
 from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import jwt
 
 REGION = "af-south-1"
 OPEN_PATHS = ("/health", "/health/live")
 OPEN_PREFIXES = ("/n/", "/c/")  # note and crop links carry their own signed tokens
+LEARNER_PREFIX = "/learn"
+LEARNER_CODE_CLAIM = "cognito:username"
 
 
 JWKS_TIMEOUT_S = 5
@@ -90,3 +95,49 @@ def needs_token(method: str, path: str) -> bool:
     if method == "OPTIONS" or path in OPEN_PATHS:
         return False
     return not path.startswith(OPEN_PREFIXES)
+
+
+def learner_verifier_from_environment() -> CognitoVerifier | None:
+    """A CognitoVerifier for the learner pool from COGNITO_LEARNER_POOL_ID and
+    COGNITO_LEARNER_CLIENT_ID, or None (learners use X-Learner-Code on the laptop)."""
+    pool = os.environ.get("COGNITO_LEARNER_POOL_ID")
+    if not pool:
+        return None
+    client = os.environ.get("COGNITO_LEARNER_CLIENT_ID")
+    if not client:
+        raise ValueError("COGNITO_LEARNER_POOL_ID is set but COGNITO_LEARNER_CLIENT_ID is not")
+    return CognitoVerifier(pool, client)
+
+
+def is_learner_path(path: str) -> bool:
+    """/learn and everything under it: the only routes a learner token opens."""
+    return path == LEARNER_PREFIX or path.startswith(LEARNER_PREFIX + "/")
+
+
+type Signer = Literal["teacher", "learner"]
+
+
+def identify(
+    token: str, teacher: TokenVerifier, learner: CognitoVerifier | None
+) -> tuple[Signer, Mapping[str, Any]]:
+    """Which pool signed `token`, and its verified claims. The issuer is read unverified only to
+    choose the verifier; that verifier then checks signature, issuer, audience and expiry. A token
+    from any other issuer goes to the teacher verifier, which refuses it."""
+    if learner is None:
+        return "teacher", teacher.verify(token)
+    unverified: dict[str, Any] = jwt.decode(token, options={"verify_signature": False})
+    if unverified.get("iss") == learner.issuer:
+        claims = learner.verify(token)
+        if not str(claims.get(LEARNER_CODE_CLAIM) or "").strip():
+            raise jwt.InvalidTokenError(f"no {LEARNER_CODE_CLAIM} in a learner token")
+        return "learner", claims
+    return "teacher", teacher.verify(token)
+
+
+def refusal(signer: Signer, path: str) -> str | None:
+    """The 403 message when `signer`'s token may not open `path`, else None."""
+    if signer == "learner" and not is_learner_path(path):
+        return "a learner sign-in opens only the learner pages"
+    if signer == "teacher" and is_learner_path(path):
+        return "the learner pages need a learner sign-in"
+    return None

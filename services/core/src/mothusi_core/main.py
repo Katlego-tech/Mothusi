@@ -54,9 +54,14 @@ from mothusi_core import health, voice
 from mothusi_core.agents.executor import Approval, execute, executor_brief
 from mothusi_core.agents.setter import MEMO_DRAFT_LIMIT, memo_too_long
 from mothusi_core.auth import (
+    LEARNER_CODE_CLAIM,
     AuthUnavailableError,
+    CognitoVerifier,
     TokenVerifier,
+    identify,
+    learner_verifier_from_environment,
     needs_token,
+    refusal,
     verifier_from_environment,
 )
 from mothusi_core.colleague import (
@@ -90,7 +95,11 @@ from mothusi_core.graph.state import RunState
 from mothusi_core.knowledge import knowledge_from_environment
 from mothusi_core.learners import (
     ClassStore,
+    DirectoryUnavailableError,
+    LaptopLearnerDirectory,
+    LearnerDirectory,
     class_store_from_environment,
+    directory_from_environment,
     make_accounts,
     record_consent,
 )
@@ -134,6 +143,7 @@ from mothusi_intake import (
 from mothusi_intake.pages import sweep_names
 from mothusi_llm import Provider
 from mothusi_outputs.sheets import answer_sheets_pdf
+from mothusi_outputs.slips import learner_slips_pdf
 from mothusi_rules import find_task, load_atp_weeks, load_pack
 
 log = logging.getLogger("mothusi")
@@ -302,11 +312,24 @@ def create_app(
     *,
     auth_from_environment: bool = True,
     voice_client: httpx.AsyncClient | None = None,
+    learner_verifier: CognitoVerifier | None = None,
+    learner_directory: LearnerDirectory | None = None,
 ) -> FastAPI:
     """The core API. With no `verifier`, Cognito auth comes from the environment (off when
-    COGNITO_USER_POOL_ID is unset); pass `auth_from_environment=False` to force it off."""
+    COGNITO_USER_POOL_ID is unset); pass `auth_from_environment=False` to force it off. Learner
+    sign-in (the learner pool's verifier and directory) comes from COGNITO_LEARNER_POOL_ID the
+    same way; with it unset, learners use X-Learner-Code on the laptop and slips carry no PIN."""
     if verifier is None and auth_from_environment:
         verifier = verifier_from_environment()
+    if learner_verifier is None and auth_from_environment:
+        learner_verifier = learner_verifier_from_environment()
+    if learner_directory is None:
+        learner_directory = (
+            directory_from_environment() if auth_from_environment else LaptopLearnerDirectory()
+        )
+    if learner_verifier is not None and verifier is None:
+        raise ValueError("COGNITO_LEARNER_POOL_ID is set but COGNITO_USER_POOL_ID is not")
+    directory = learner_directory
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -338,12 +361,14 @@ def create_app(
 
     if verifier is not None:
         teacher_auth = verifier
+        learner_auth = learner_verifier
 
         @app.middleware("http")
-        async def require_teacher(  # pyright: ignore[reportUnusedFunction]
+        async def require_sign_in(  # pyright: ignore[reportUnusedFunction]
             request: Request, call_next: Callable[[Request], Awaitable[Response]]
         ) -> Response:
-            if needs_token(request.method, request.url.path):
+            path = request.url.path
+            if needs_token(request.method, path):
                 header = request.headers.get("authorization", "")
                 scheme, _, token = header.partition(" ")
                 if scheme.lower() != "bearer" or not token:
@@ -351,8 +376,18 @@ def create_app(
                 try:
                     # In a thread: fetching Cognito's keys is blocking I/O, and the event loop
                     # also serves /health/live, the SSE pings and the running assessments.
-                    claims = await asyncio.to_thread(teacher_auth.verify, token)
-                    request.state.teacher_sub = str(claims.get("sub") or "")
+                    signer, claims = await asyncio.to_thread(
+                        identify, token, teacher_auth, learner_auth
+                    )
+                    # learner-section.md §6.3: each pool opens only its own side of the API.
+                    refused = refusal(signer, path)
+                    if refused is not None:
+                        return JSONResponse({"message": refused}, status_code=403)
+                    if signer == "learner":
+                        code = str(claims[LEARNER_CODE_CLAIM]).strip().upper()
+                        request.state.learner_code = code
+                    else:
+                        request.state.teacher_sub = str(claims.get("sub") or "")
                 except jwt.InvalidTokenError:
                     return JSONResponse({"message": "sign in again"}, status_code=401)
                 except AuthUnavailableError:
@@ -878,11 +913,27 @@ def create_app(
         return store
 
     async def learner(request: Request) -> LearnerAccount:
-        """learner-section.md §6.1. On the laptop (sign-in off) the code comes from
-        X-Learner-Code (Katlego, 2026-11-11); with sign-in on, the header is ignored and learners
-        need the learner pool."""
+        """learner-section.md §6.1, §6.3. With sign-in on, the code is the learner token's
+        cognito:username (the middleware verified it and refuses teacher tokens here), and the
+        header is ignored; the first signed-in call makes a consented account active. On the
+        laptop (sign-in off) the code comes from X-Learner-Code (Katlego, 2026-11-11)."""
         if sign_in_on:
-            raise HTTPException(401, {"message": "learner sign-in is not set up here yet"})
+            signed: str = getattr(request.state, "learner_code", "")
+            if not signed:  # no learner pool here: only a teacher token could have got this far
+                raise HTTPException(401, {"message": "learner sign-in is not set up here yet"})
+            account = await class_store(request).account(signed)
+            if account is None:
+                raise HTTPException(
+                    403, {"message": "this code is not in a class any more; ask your teacher"}
+                )
+            if account.state not in ("consented", "active"):
+                raise HTTPException(
+                    403, {"message": "this code is not active; your teacher activates it"}
+                )
+            if account.state == "consented":
+                account = account.model_copy(update={"state": "active"})
+                await class_store(request).save_accounts([account])
+            return account
         code = request.headers.get("x-learner-code", "").strip().upper()
         if not code:
             raise HTTPException(401, {"message": "give your learner code"})
@@ -1014,11 +1065,46 @@ def create_app(
         attempts = await attempt_store(request).of_test(record.class_id, test_id)
         return progress(record.test, attempts, await store.names(record.class_id))
 
+    @app.get("/classes/{class_id}/slips.pdf")
+    async def class_slips(request: Request, class_id: str) -> Response:  # pyright: ignore[reportUnusedFunction]
+        """learner-section.md §6.2, §6.3: one slip per consented learner without an active
+        account, each with a one-time PIN made at this call (its Cognito user created, or given
+        a fresh temporary PIN) and shown only in this PDF. On the laptop the slip says no PIN is
+        needed. No roster name is on any slip."""
+        store, group = await owned_class(request, class_id)
+        waiting = [a.code for a in await store.accounts(class_id) if a.state == "consented"]
+        if not waiting:
+            raise conflict("no learner in this class has consent recorded and still needs a slip")
+        try:
+            slips = [(code, await directory.issue_pin(code)) for code in waiting]
+        except DirectoryUnavailableError as error:
+            log.warning("slips for %s: the learner pool refused: %s", class_id, error)
+            raise HTTPException(
+                503, {"message": "sign-in accounts could not be made just now; try again"}
+            ) from error
+        return Response(
+            learner_slips_pdf(group.label, slips),
+            media_type="application/pdf",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'attachment; filename="slips-{class_id}.pdf"',
+            },
+        )
+
     @app.delete("/classes/{class_id}", status_code=204)
     async def close_class(request: Request, class_id: str) -> Response:  # pyright: ignore[reportUnusedFunction]
-        """learner-section.md §7: closing a class deletes its learner codes, consent records
-        and roster names at once. Cognito accounts go too once the learner pool exists."""
+        """learner-section.md §7: closing a class deletes its learners' sign-in accounts, then
+        its codes, consent records and roster names at once. The sign-in accounts go first: if
+        Cognito cannot delete them the class stays, so closing it again finishes the job."""
         store, _group = await owned_class(request, class_id)
+        codes = [a.code for a in await store.accounts(class_id)]
+        try:
+            await directory.delete(codes)
+        except DirectoryUnavailableError as error:
+            log.warning("closing %s: the learner pool refused: %s", class_id, error)
+            raise HTTPException(
+                503, {"message": "the learners' sign-in accounts could not be deleted; try again"}
+            ) from error
         await store.delete_class(class_id)
         return Response(status_code=204)
 
