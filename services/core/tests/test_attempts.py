@@ -190,7 +190,8 @@ def test_with_sign_in_on_the_header_is_ignored(
     with TestClient(create_app(planner, verifier=Teachers())) as c:  # type: ignore[arg-type]
         headers = {"Authorization": "Bearer t", "X-Learner-Code": "ABCDEFGH"}
         refused = c.get("/learn/tests", headers=headers)
-        assert refused.status_code == 401 and "learner sign-in" in refused.text
+        # learner-section.md §6.3: a teacher token is refused on /learn/* (403), pool or none.
+        assert refused.status_code == 403 and "learner sign-in" in refused.text
 
 
 def test_the_postgres_attempt_store_and_its_cascade() -> None:

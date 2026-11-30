@@ -129,3 +129,18 @@ def test_slips_accept_crockford_alphabet() -> None:
     slips = [(code, "000000") for code in ("01234567", "89ABCDEF", "GHJKMNPQ", "RSTVWXYZ")]
     text = PdfReader(BytesIO(learner_slips_pdf("10A", slips))).pages[0].extract_text()
     assert all(code in text for code, _ in slips)
+
+
+LAPTOP_INSTRUCTIONS = "Sign in at the address your teacher gives you."
+
+
+def test_slips_without_a_pin_say_none_is_needed_on_this_computer() -> None:
+    slips: list[tuple[str, str | None]] = [("ABCDEF12", None), ("ABCDEF13", None)]
+    text = PdfReader(BytesIO(learner_slips_pdf("10A", slips))).pages[0].extract_text()
+    normalized = " ".join(text.split())
+    expected = " ".join(
+        f"10A Your code {code} PIN: not needed on this computer {LAPTOP_INSTRUCTIONS}"
+        for code, _ in slips
+    )
+    assert normalized == expected
+    assert "First PIN" not in text and "new PIN" not in text

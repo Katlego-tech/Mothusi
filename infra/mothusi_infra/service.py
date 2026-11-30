@@ -140,6 +140,8 @@ class MothusiService(Stack):
                     MOTHUSI_NOTE_LINK_DAYS="14",
                     COGNITO_USER_POOL_ID=parameter("cognito/user-pool-id"),
                     COGNITO_CLIENT_ID=parameter("cognito/client-id"),
+                    COGNITO_LEARNER_POOL_ID=parameter("cognito/learner-pool-id"),
+                    COGNITO_LEARNER_CLIENT_ID=parameter("cognito/learner-client-id"),
                 )
                 if "knowledge" in names:
                     env["KNOWLEDGE_URL"] = f"http://knowledge.{stage.namespace}:8000"
@@ -208,6 +210,24 @@ class MothusiService(Stack):
                                 service="cognito-idp",
                                 resource="userpool",
                                 resource_name=parameter("cognito/user-pool-id"),
+                            )
+                        ],
+                    )
+                )
+                # learner-section.md §6.3: slips create learner users and reset PINs; closing a
+                # class deletes them. The learner pool only, never the teachers'.
+                role.add_to_policy(
+                    iam.PolicyStatement(
+                        actions=[
+                            "cognito-idp:AdminCreateUser",
+                            "cognito-idp:AdminSetUserPassword",
+                            "cognito-idp:AdminDeleteUser",
+                        ],
+                        resources=[
+                            self.format_arn(
+                                service="cognito-idp",
+                                resource="userpool",
+                                resource_name=parameter("cognito/learner-pool-id"),
                             )
                         ],
                     )

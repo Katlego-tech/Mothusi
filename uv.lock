@@ -1052,6 +1052,7 @@ name = "mothusi-core"
 version = "0.1.0"
 source = { editable = "services/core" }
 dependencies = [
+    { name = "boto3" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "langgraph" },
@@ -1071,6 +1072,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "boto3", specifier = "==1.43.127" },
     { name = "fastapi", specifier = "==0.162.2" },
     { name = "httpx", specifier = "==0.28.1" },
     { name = "langgraph", specifier = "==1.2.20" },

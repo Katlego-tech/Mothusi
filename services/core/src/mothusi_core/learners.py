@@ -3,6 +3,10 @@
 A learner is a random code; the name lives only in the class's roster, which only the class's own
 teacher reads. Two stores share one protocol: Postgres when POSTGRES_URL is set (AWS: RDS under the
 mothusi-data key), JSON files under the data directory otherwise (the laptop, tests).
+
+The learner directory is where a code signs in (§6.3): the Cognito learner pool on AWS, where
+printing slips makes each user with a one-time PIN and closing a class deletes them; nothing on the
+laptop, where the code alone is typed in.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import shutil
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
@@ -23,6 +27,7 @@ from psycopg.rows import DictRow, dict_row
 from mothusi_contracts import ClassGroup, ConsentRecord, LearnerAccount, new_learner_code
 
 BASIS = "signed parental consent form held by the school"
+REGION = "af-south-1"
 
 
 class ClassStore(Protocol):
@@ -299,3 +304,110 @@ def _consent(account: LearnerAccount) -> str | None:
 def class_store_from_environment(data_dir: Path) -> ClassStore:
     url = os.environ.get("POSTGRES_URL")
     return PostgresClassStore(url) if url else FileClassStore(data_dir)
+
+
+# ------------------------------------------------------------------ the learner directory
+
+
+class DirectoryUnavailableError(Exception):
+    """The learner pool could not be changed (throttled, unreachable, refused): try again."""
+
+
+class LearnerDirectory(Protocol):
+    async def issue_pin(self, code: str) -> str | None:
+        """A fresh one-time PIN for `code`, its account made if new; None where no PIN is used."""
+        ...
+
+    async def delete(self, codes: Sequence[str]) -> None:
+        """Every listed code's sign-in account, gone; a code with no account is not an error."""
+        ...
+
+
+def new_pin(randbelow: Callable[[int], int] = secrets.randbelow) -> str:
+    """Six random digits: a temporary password the learner replaces at first sign-in."""
+    return f"{randbelow(10**6):06d}"
+
+
+class LaptopLearnerDirectory:
+    """The laptop: no learner pool, so there is no PIN to make and no account to delete."""
+
+    async def issue_pin(self, code: str) -> str | None:
+        return None
+
+    async def delete(self, codes: Sequence[str]) -> None:
+        return None
+
+
+class CognitoLearnerDirectory:
+    """The learner pool (§6.3). AdminCreateUser with the PIN as the temporary password and no
+    message (the slip carries it); an existing user gets a fresh temporary PIN instead. Either
+    way the first sign-in forces a new PIN (NEW_PASSWORD_REQUIRED)."""
+
+    def __init__(
+        self,
+        pool_id: str,
+        client: Any = None,
+        *,
+        pin: Callable[[], str] = new_pin,
+    ) -> None:
+        self.pool_id = pool_id
+        self._client = client
+        self._pin = pin
+
+    def _cognito(self) -> Any:
+        if self._client is None:
+            import boto3  # pyright: ignore[reportMissingTypeStubs]
+
+            self._client = cast(Any, boto3).client("cognito-idp", region_name=REGION)
+        return self._client
+
+    def _issue(self, code: str) -> str:
+        from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]
+            BotoCoreError,
+            ClientError,
+        )
+
+        cognito = self._cognito()
+        pin = self._pin()
+        try:
+            try:
+                cognito.admin_create_user(
+                    UserPoolId=self.pool_id,
+                    Username=code,
+                    TemporaryPassword=pin,
+                    MessageAction="SUPPRESS",
+                )
+            except cognito.exceptions.UsernameExistsException:
+                cognito.admin_set_user_password(
+                    UserPoolId=self.pool_id, Username=code, Password=pin, Permanent=False
+                )
+        except (ClientError, BotoCoreError) as error:
+            raise DirectoryUnavailableError(str(error)) from error
+        return pin
+
+    def _delete(self, codes: Sequence[str]) -> None:
+        from botocore.exceptions import (  # pyright: ignore[reportMissingTypeStubs]
+            BotoCoreError,
+            ClientError,
+        )
+
+        cognito = self._cognito()
+        for code in codes:
+            try:
+                cognito.admin_delete_user(UserPoolId=self.pool_id, Username=code)
+            except cognito.exceptions.UserNotFoundException:
+                continue  # never given a slip, or deleted by an earlier close that failed later
+            except (ClientError, BotoCoreError) as error:
+                raise DirectoryUnavailableError(str(error)) from error
+
+    async def issue_pin(self, code: str) -> str | None:
+        return await asyncio.to_thread(self._issue, code)
+
+    async def delete(self, codes: Sequence[str]) -> None:
+        await asyncio.to_thread(self._delete, codes)
+
+
+def directory_from_environment() -> LearnerDirectory:
+    """The Cognito learner pool when COGNITO_LEARNER_POOL_ID is set, else the laptop's none."""
+    pool = os.environ.get("COGNITO_LEARNER_POOL_ID")
+    return CognitoLearnerDirectory(pool) if pool else LaptopLearnerDirectory()
