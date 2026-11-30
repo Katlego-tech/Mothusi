@@ -365,6 +365,48 @@ exports.handler = async (event) => {
         )
         domain_prefix = f"{stage.prefix}-{self.account}"
         cognito.CfnUserPoolDomain(self, "HostedUi", user_pool_id=pool.ref, domain=domain_prefix)
+        # learner-section.md §6.3: the learners' own pool. Username = the learner's code; the
+        # password is a PIN (6 characters, no class rules); no email, phone or MFA; only the core
+        # creates users (from "Print sign-in slips"), and only an admin can reset a PIN.
+        learners = cognito.CfnUserPool(
+            self,
+            "Learners",
+            user_pool_name=f"{stage.label}-learners",
+            admin_create_user_config=cognito.CfnUserPool.AdminCreateUserConfigProperty(
+                allow_admin_create_user_only=True
+            ),
+            policies=cognito.CfnUserPool.PoliciesProperty(
+                password_policy=cognito.CfnUserPool.PasswordPolicyProperty(
+                    minimum_length=6,
+                    require_lowercase=False,
+                    require_uppercase=False,
+                    require_numbers=False,
+                    require_symbols=False,
+                )
+            ),
+            mfa_configuration="OFF",
+            account_recovery_setting=cognito.CfnUserPool.AccountRecoverySettingProperty(
+                recovery_mechanisms=[
+                    cognito.CfnUserPool.RecoveryOptionProperty(name="admin_only", priority=1)
+                ]
+            ),
+        )
+        learner_client = cognito.CfnUserPoolClient(
+            self,
+            "LearnerClient",
+            user_pool_id=learners.ref,
+            generate_secret=False,
+            allowed_o_auth_flows_user_pool_client=True,
+            allowed_o_auth_flows=["code"],
+            allowed_o_auth_scopes=["openid"],
+            supported_identity_providers=["COGNITO"],
+            callback_ur_ls=[Fn.join("", [console_url, "/learn/callback"])],
+            logout_ur_ls=[Fn.join("", [console_url, "/learn"])],
+        )
+        learner_prefix = f"{domain_prefix}-learn"
+        cognito.CfnUserPoolDomain(
+            self, "LearnerHostedUi", user_pool_id=learners.ref, domain=learner_prefix
+        )
         values = {
             "front/distribution-domain": distribution.attr_domain_name,
             "front/distribution-id": distribution.ref,
@@ -373,6 +415,11 @@ exports.handler = async (event) => {
             "cognito/user-pool-id": pool.ref,
             "cognito/client-id": client.ref,
             "cognito/domain": f"https://{domain_prefix}.auth.{self.region}.amazoncognito.com",
+            "cognito/learner-pool-id": learners.ref,
+            "cognito/learner-client-id": learner_client.ref,
+            "cognito/learner-domain": (
+                f"https://{learner_prefix}.auth.{self.region}.amazoncognito.com"
+            ),
         }
         for suffix, value in values.items():
             ssm.StringParameter(

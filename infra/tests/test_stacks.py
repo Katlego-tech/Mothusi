@@ -417,10 +417,105 @@ def test_cors_secret_and_cognito(front):
             "AdminCreateUserConfig": {"AllowAdminCreateUserOnly": True},
         },
     )
-    client = properties(front, "AWS::Cognito::UserPoolClient")[0]
+    client = next(
+        c
+        for c in properties(front, "AWS::Cognito::UserPoolClient")
+        if "/auth/callback" in json.dumps(c["CallbackURLs"])
+    )
     assert client["GenerateSecret"] is False and client["AllowedOAuthFlows"] == ["code"]
     assert "/auth/callback" in json.dumps(client["CallbackURLs"])
     assert "localhost" not in json.dumps(client)
+
+
+def test_the_learner_pool_holds_only_a_code_and_a_pin(front):
+    """learner-section.md §6.3, base design §6.1: username = code, a 6-digit PIN is a valid
+    password, no email or phone attribute, no MFA, no self sign-up, admin recovery only."""
+    pools = {p["UserPoolName"]: p for p in properties(front, "AWS::Cognito::UserPool")}
+    assert set(pools) == {"mothusi-teachers", "mothusi-learners"}
+    learners = pools["mothusi-learners"]
+    assert learners["AdminCreateUserConfig"] == {"AllowAdminCreateUserOnly": True}
+    assert learners["Policies"]["PasswordPolicy"] == {
+        "MinimumLength": 6,
+        "RequireLowercase": False,
+        "RequireUppercase": False,
+        "RequireNumbers": False,
+        "RequireSymbols": False,
+    }
+    assert learners["MfaConfiguration"] == "OFF"
+    assert learners["AccountRecoverySetting"] == {
+        "RecoveryMechanisms": [{"Name": "admin_only", "Priority": 1}]
+    }
+    for absent in (
+        "UsernameAttributes",
+        "AliasAttributes",
+        "AutoVerifiedAttributes",
+        "Schema",
+        "EmailConfiguration",
+        "SmsConfiguration",
+    ):
+        assert absent not in learners, absent
+    text = json.dumps(learners).lower()
+    assert "email" not in text and "phone" not in text
+
+    pool_ids = {
+        p["Properties"]["UserPoolName"]: key
+        for key, p in front.find_resources("AWS::Cognito::UserPool").items()
+    }
+    clients = properties(front, "AWS::Cognito::UserPoolClient")
+    learner_client = next(c for c in clients if "/learn/callback" in json.dumps(c))
+    assert learner_client["UserPoolId"] == {"Ref": pool_ids["mothusi-learners"]}
+    assert learner_client["GenerateSecret"] is False
+    assert learner_client["AllowedOAuthFlows"] == ["code"]
+    assert learner_client["AllowedOAuthScopes"] == ["openid"]
+    assert learner_client["SupportedIdentityProviders"] == ["COGNITO"]
+    assert "localhost" not in json.dumps(learner_client)
+    teacher_client = next(c for c in clients if c is not learner_client)
+    assert "/learn/callback" not in json.dumps(teacher_client)
+
+    domains = {
+        json.dumps(d["Domain"]): d["UserPoolId"]
+        for d in properties(front, "AWS::Cognito::UserPoolDomain")
+    }
+    learner_domain = next(k for k in domains if "-learn" in k)
+    assert domains[learner_domain] == {"Ref": pool_ids["mothusi-learners"]}
+    params = {p["Name"]: json.dumps(p["Value"]) for p in properties(front, "AWS::SSM::Parameter")}
+    assert pool_ids["mothusi-learners"] in params[f"/{A}/cognito/learner-pool-id"]
+    assert "-learn.auth." in params[f"/{A}/cognito/learner-domain"]
+    assert params[f"/{A}/cognito/learner-domain"].count("https://") == 1
+
+
+def test_the_core_may_manage_learner_users_in_the_learner_pool_only():
+    t = service_template()
+    task = properties(t, "AWS::ECS::TaskDefinition")[0]
+    env = {e["Name"]: e["Value"] for e in task["ContainerDefinitions"][0]["Environment"]}
+    ssm_params = t.to_json()["Parameters"]
+
+    def ssm_ref(value):
+        """The SSM path a {"Ref": ...} environment value or ARN part resolves to."""
+        return ssm_params[value["Ref"]]["Default"]
+
+    assert ssm_ref(env["COGNITO_LEARNER_POOL_ID"]) == f"/{A}/cognito/learner-pool-id"
+    assert ssm_ref(env["COGNITO_LEARNER_CLIENT_ID"]) == f"/{A}/cognito/learner-client-id"
+    admin = {"AdminCreateUser", "AdminSetUserPassword", "AdminDeleteUser"}
+    found = []
+    for policy in properties(t, "AWS::IAM::Policy"):
+        for statement in policy["PolicyDocument"]["Statement"]:
+            actions = statement["Action"]
+            actions = [actions] if isinstance(actions, str) else actions
+            named = {a.removeprefix("cognito-idp:") for a in actions if "cognito-idp" in a}
+            if named & admin:
+                found.append(statement)
+                assert named == admin and statement["Effect"] == "Allow"
+                resource = statement["Resource"]
+                assert not isinstance(resource, list) and "*" not in json.dumps(resource)
+                refs = [
+                    ssm_ref(part)
+                    for part in resource["Fn::Join"][1]
+                    if isinstance(part, dict) and "Ref" in part and part["Ref"] in ssm_params
+                ]
+                assert refs == [f"/{A}/cognito/learner-pool-id"]
+                assert ":userpool/" in json.dumps(resource)
+    assert len(found) == 1
 
 
 def test_dev_cors_is_opt_in():
@@ -521,6 +616,8 @@ def test_core_singleton_and_ssm_wiring():
         "bucket/bundles",
         "cognito/user-pool-id",
         "cognito/client-id",
+        "cognito/learner-pool-id",
+        "cognito/learner-client-id",
         "front/distribution-domain",
     ):
         assert f"/{A}/{path}" in text
@@ -705,6 +802,9 @@ def test_upload_cors_exact_rule_and_front_outputs(front):
             "cognito/user-pool-id",
             "cognito/client-id",
             "cognito/domain",
+            "cognito/learner-pool-id",
+            "cognito/learner-client-id",
+            "cognito/learner-domain",
         )
     }
     assert "Fn::ImportValue" not in json.dumps(front.to_json())
