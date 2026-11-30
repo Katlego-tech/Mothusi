@@ -212,7 +212,7 @@ Result {
 }
 ```
 
-The learner sees no rationale text from the Marker, no feedback prose and no hints. The "why" is the
+The learner sees no rationale text from the Marker, no feedback prose and no hints. *(Amended 2026-11-14 by ADR 0004: while solving, before submission, the learner may read hints from the teacher-approved ladder; see the learner-section lane design (docs/design/learner-section.md, local). The Result itself is unchanged.)* The "why" is the
 quote of their own words and the memo's working.
 
 ### 6.4 Contracts, verbatim (packages/contracts/src/mothusi_contracts/learners.py, exported)
